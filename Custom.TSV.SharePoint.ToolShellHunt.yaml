@@ -1,0 +1,144 @@
+name: Custom.TSV.SharePoint.ToolShellHunt
+author: TSV Group (https://tsvgroup.co)
+description: |
+  Read-only hunt for SharePoint "ToolShell" exploitation (CVE-2025-49704,
+  CVE-2025-49706, CVE-2025-53770, CVE-2025-53771) and the follow-on activity of
+  Storm-2603 (Warlock / GOLD SALEM): LAYOUTS web shells, IIS log hits, rogue IIS
+  modules, w3wp child processes, Defender tampering, lateral-movement tooling,
+  new scheduled tasks and services, SQL Server logs and backups, ransom markers.
+  Collects and hashes; modifies nothing. Every row carries a Check column.
+
+type: CLIENT
+
+parameters:
+  - name: SinceDate
+    default: "2025-07-01"
+    description: Look-back for recent writes, new tasks and SQL backups (YYYY-MM-DD).
+
+precondition: SELECT OS FROM info() WHERE OS = 'windows'
+
+sources:
+  - query: |
+      // ---------------------------------------------------------------- 1. WEBSHELLS
+      // SharePoint LAYOUTS is the drop location. 15 = SP2013/2019 hive, 16 = SP2016/SE hive.
+      LET layouts_globs = [
+        "C:/Program Files/Common Files/Microsoft Shared/Web Server Extensions/1*/TEMPLATE/LAYOUTS/**/*.aspx",
+        "C:/Program Files/Common Files/Microsoft Shared/Web Server Extensions/1*/TEMPLATE/LAYOUTS/**/*.js",
+        "C:/Program Files/Common Files/Microsoft Shared/Web Server Extensions/1*/TEMPLATE/LAYOUTS/**/*.ashx",
+        "C:/Program Files/Common Files/Microsoft Shared/Web Server Extensions/1*/TEMPLATE/LAYOUTS/**/*.asmx"
+      ]
+
+      // Known Storm-2603 filenames, plus anything recently written into LAYOUTS.
+      LET known_shells = "^(spinstall0?|spinstall[12b]|debug_dev|info3|xxx|ghostfile|shell|cmd|test)\\.(aspx|js|ashx)$"
+
+      LET webshells =
+        SELECT OSPath, Name, Size, Mtime, Btime, Ctime,
+               hash(path=OSPath).SHA256 AS SHA256,
+               if(condition= Name =~ known_shells, then="KNOWN-TOOLSHELL-NAME", else="RECENT-WRITE") AS Reason,
+               read_file(filename=OSPath, length=2000) AS Head
+        FROM glob(globs=layouts_globs)
+        WHERE Name =~ known_shells OR Mtime > timestamp(epoch=SinceDate)
+
+      // ---------------------------------------------------------------- 2. IIS LOGS
+      // The exploit signature: POST /_layouts/15/ToolPane.aspx with Referer /_layouts/SignOut.aspx
+      // then GET  /_layouts/15/spinstall0.aspx to retrieve the MachineKey.
+      LET iis_hits =
+        SELECT OSPath, Line
+        FROM parse_lines(filename={
+            SELECT OSPath FROM glob(globs=[
+              "C:/inetpub/logs/LogFiles/**/*.log",
+              "C:/Windows/System32/LogFiles/**/*.log"])
+        })
+        WHERE Line =~ "(?i)(ToolPane\\.aspx|spinstall|SignOut\\.aspx|debug_dev\\.js|ghostfile|/_layouts/15/[a-z0-9_]{1,20}\\.aspx\\?)"
+
+      // ---------------------------------------------------------------- 3. IIS BACKDOOR / ROGUE ASSEMBLIES
+      LET iis_modules =
+        SELECT OSPath, Name, Size, Mtime, hash(path=OSPath).SHA256 AS SHA256,
+               authenticode(filename=OSPath).Trusted AS Trusted
+        FROM glob(globs=[
+            "C:/Windows/System32/inetsrv/*.dll",
+            "C:/inetpub/**/bin/*.dll",
+            "C:/Program Files/Common Files/Microsoft Shared/Web Server Extensions/1*/ISAPI/*.dll",
+            "C:/Windows/Microsoft.NET/Framework64/*/Temporary ASP.NET Files/**/*.dll"])
+        WHERE Name =~ "(?i)(IIS_Server_dll|ghost|shell|backdoor)" OR Trusted != "trusted"
+
+      // ---------------------------------------------------------------- 4. w3wp CHILD PROCESSES
+      // A worker process spawning a shell is the clearest live sign of webshell execution.
+      LET w3wp_children =
+        SELECT Pid, Ppid, Name, CommandLine, Username, CreateTime, Exe,
+               authenticode(filename=Exe).Trusted AS Trusted
+        FROM pslist()
+        WHERE Ppid IN (SELECT Pid FROM pslist() WHERE Name =~ "(?i)^w3wp\\.exe$")
+
+      // ---------------------------------------------------------------- 5. DEFENDER TAMPERING
+      // Storm-2603 abuses services.exe to write these keys directly.
+      LET defender_tamper =
+        SELECT OSPath, Name, Data.value AS Value
+        FROM glob(globs=[
+            "HKEY_LOCAL_MACHINE/SOFTWARE/Policies/Microsoft/Windows Defender/**",
+            "HKEY_LOCAL_MACHINE/SOFTWARE/Microsoft/Windows Defender/Exclusions/**",
+            "HKEY_LOCAL_MACHINE/SYSTEM/CurrentControlSet/Services/WinDefend/*"],
+            accessor="registry")
+        WHERE Name =~ "(?i)(DisableAntiSpyware|DisableRealtimeMonitoring|DisableBehaviorMonitoring|DisableIOAVProtection|DisableScanOnRealtimeEnable|TamperProtection|Start|Paths|Extensions|Processes)"
+
+      // ---------------------------------------------------------------- 6. LATERAL-MOVEMENT TOOLING
+      LET tooling =
+        SELECT OSPath, Name, Size, Mtime, hash(path=OSPath).SHA256 AS SHA256
+        FROM glob(globs=[
+            "C:/Users/**", "C:/ProgramData/**", "C:/Windows/Temp/**", "C:/Temp/**", "C:/inetpub/**"])
+        WHERE Name =~ "(?i)^(psexec.*|paexec.*|mimikatz.*|procdump.*|rclone.*|winpeas.*|sharphound.*|rubeus.*|nltest|adfind|netscan.*)\\.(exe|sys|dll)$"
+          AND NOT OSPath =~ "(?i)\\\\(WinSxS|Servicing)\\\\"
+
+      // ---------------------------------------------------------------- 7. SCHEDULED TASKS + SERVICES
+      LET new_tasks =
+        SELECT OSPath, Mtime, parse_xml(file=OSPath) AS Task
+        FROM glob(globs=["C:/Windows/System32/Tasks/**"])
+        WHERE Mtime > timestamp(epoch=SinceDate) AND NOT IsDir
+
+      LET susp_services =
+        SELECT Name, DisplayName, PathName, ServiceType, StartMode, State
+        FROM Artifact.Windows.System.Services()
+        WHERE PathName =~ "(?i)(\\\\Users\\\\|\\\\ProgramData\\\\|\\\\Temp\\\\|\\\\Public\\\\|\\\\inetpub\\\\|powershell|cmd\\.exe|rundll32|regsvr32|mshta)"
+
+      // ---------------------------------------------------------------- 8. SQL SERVER
+      // SharePoint content DBs live here. Untapped log source in an estate with no SIEM.
+      LET sql_logs =
+        SELECT OSPath, Size, Mtime
+        FROM glob(globs=[
+            "C:/Program Files/Microsoft SQL Server/MSSQL*/MSSQL/Log/ERRORLOG*",
+            "C:/Program Files/Microsoft SQL Server/MSSQL*/MSSQL/Log/log_*.trc",
+            "C:/Program Files/Microsoft SQL Server/MSSQL*/MSSQL/Log/SQLAGENT.*",
+            "C:/Program Files/Microsoft SQL Server/MSSQL*/MSSQL/Backup/**",
+            "D:/**/MSSQL/Log/ERRORLOG*", "E:/**/MSSQL/Log/ERRORLOG*"])
+
+      // xp_cmdshell / sysadmin changes / failed logins in the ERRORLOG
+      LET sql_errorlog_hits =
+        SELECT OSPath, Line
+        FROM parse_lines(filename={ SELECT OSPath FROM sql_logs WHERE OSPath =~ "ERRORLOG" })
+        WHERE Line =~ "(?i)(xp_cmdshell|sp_configure|Login failed|sysadmin|CLR|OPENROWSET|BULK INSERT|linked server|xp_regwrite)"
+
+      // Native backups of content DBs immediately before encryption = what exfiltration looks like here.
+      LET sql_backup_files =
+        SELECT OSPath, Size, Mtime, Btime
+        FROM glob(globs=["C:/**/*.bak", "D:/**/*.bak", "E:/**/*.bak", "C:/**/*.trn", "D:/**/*.trn"])
+        WHERE Mtime > timestamp(epoch=SinceDate)
+
+      // ---------------------------------------------------------------- 9. RANSOMWARE MARKERS
+      LET ransom =
+        SELECT OSPath, Name, Size, Mtime, hash(path=OSPath).SHA256 AS SHA256
+        FROM glob(globs=["C:/**/*.x2anylock", "C:/**/How To Restore Your Files.txt",
+                         "D:/**/*.x2anylock", "E:/**/*.x2anylock"])
+
+      // ---------------------------------------------------------------- OUTPUT
+      SELECT "1-webshells" AS Check, * FROM webshells
+      UNION ALL SELECT "2-iis-log-hits"     AS Check, * FROM iis_hits
+      UNION ALL SELECT "3-iis-modules"      AS Check, * FROM iis_modules
+      UNION ALL SELECT "4-w3wp-children"    AS Check, * FROM w3wp_children
+      UNION ALL SELECT "5-defender-tamper"  AS Check, * FROM defender_tamper
+      UNION ALL SELECT "6-tooling"          AS Check, * FROM tooling
+      UNION ALL SELECT "7a-new-tasks"       AS Check, * FROM new_tasks
+      UNION ALL SELECT "7b-susp-services"   AS Check, * FROM susp_services
+      UNION ALL SELECT "8a-sql-logs"        AS Check, * FROM sql_logs
+      UNION ALL SELECT "8b-sql-errorlog"    AS Check, * FROM sql_errorlog_hits
+      UNION ALL SELECT "8c-sql-backups"     AS Check, * FROM sql_backup_files
+      UNION ALL SELECT "9-ransom-markers"   AS Check, * FROM ransom
